@@ -1,23 +1,120 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { reduced } from "../lib/gsap";
 
 /**
- * Minimal play button: slowly walks the whole page from top to bottom.
+ * Minimal play button: walks the whole page from top to bottom.
  *
- * - driven by rAF + window.scrollBy so ScrollTrigger pins/scrubs stay in sync
- * - never hijacks: any wheel / touch / key / link press hands control back
+ * Pacing is computed section by section, because the chapters are not equal:
+ * some are 700vh of pinned, scrubbed animation (Five words, Something I'm
+ * building) and others are barely one screen of dense copy (SWOT, Action,
+ * Wellbeing). A single px/s figure starves the copy and over-credits the
+ * animations, so each chapter gets a share of time from its own content:
+ *
+ *   anim  = pinned screens  × SEC_PER_SCREEN   (time to let a scrub play out)
+ *   read  = words           / WORDS_PER_MIN    (time to actually read it)
+ *   share = max(anim, read), clamped
+ *
+ * The shares are then normalised to a target run-time, and velocity inside a
+ * chapter is px ÷ share, eased at boundaries so it never jumps.
+ *
+ * - rAF + window.scrollBy keeps ScrollTrigger pins/scrubs in sync
+ * - any wheel / touch / key / link press hands control back
  * - stops at the bottom and turns into a "replay from the top" control
  * - the ring around the button doubles as whole-page progress
  */
 
 type Phase = "idle" | "playing" | "done";
 
-/** Whole-site run-time target, clamped to sane speeds for very short/long pages. */
-const RUN_SECONDS = 300;
-const speedFor = (max: number) => {
-  const base = Math.min(150, Math.max(36, max / RUN_SECONDS));
-  return reduced ? Math.min(base, 90) : base; // gentler under reduced motion
+const cfg = {
+  /** Whole-run target, with a band we tolerate before rescaling. */
+  targetTotal: 330,
+  band: [280, 420] as const,
+  /** Seconds to drink in one screen-height of pinned, scrubbed animation. */
+  secPerScreen: 3,
+  /** Deliberate reading speed (words per minute) — slower than a report. */
+  wordsPerMin: 170,
+  /** Per-chapter share bounds (seconds). */
+  minShare: 9,
+  maxShare: 75,
+  /** Velocity bounds (px per second) so nothing freezes or blurs. */
+  minSpeed: 32,
+  maxSpeed: 165,
+  /** The opening and closing frames deserve room to breathe. */
+  edgeBias: 1.25,
 };
+
+type Seg = { start: number; px: number; sec: number; speed: number };
+
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
+/** Visible words only — skips aria-hidden decoration, screen-reader text, scripts. */
+function countWords(el: HTMLElement) {
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const p = node.parentElement;
+      if (!p) return NodeFilter.FILTER_REJECT;
+      if (p.closest('[aria-hidden="true"], .sr-only, .rm-hide, script, style')) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      const st = getComputedStyle(p);
+      if (st.display === "none" || st.visibility === "hidden") return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  let text = "";
+  let n: Node | null;
+  while ((n = walker.nextNode())) text += " " + n.nodeValue;
+  return (text.match(/[\p{L}\p{N}][\p{L}\p{N}'’-]*/gu) ?? []).length;
+}
+
+/**
+ * Splits the page into chapter-length segments and gives each a velocity.
+ *
+ * Each chapter earns time from whichever is larger: the length of its pinned
+ * scrub (so animations actually play out) or the time needed to read its copy
+ * (so text chapters are not skipped). Time is then turned into px/s, which is
+ * clamped so no chapter crawls to a halt or streaks past. Only if the total
+ * run-time falls outside the comfortable band do we rescale once — the clamps
+ * mean we converge on that band rather than snapping to an exact target.
+ */
+function buildSegments() {
+  const vh = window.innerHeight || 1;
+  const docBottom = document.documentElement.scrollHeight;
+  const nodes = Array.from(document.querySelectorAll<HTMLElement>("main > [id^='ch-']"));
+
+  const tops = nodes.map((el) => el.getBoundingClientRect().top + window.scrollY);
+  const frames = nodes.map((el, i) => {
+    const px = Math.max(1, (tops[i + 1] ?? docBottom) - tops[i]);
+    const screens = px / vh;
+    const anim = Math.max(0, screens - 1) * cfg.secPerScreen;
+    const read = (countWords(el) / cfg.wordsPerMin) * 60;
+    const edge = i === 0 || i === nodes.length - 1 ? cfg.edgeBias : 1;
+    const share = clamp(Math.max(anim, read) * edge, cfg.minShare, cfg.maxShare);
+    return { start: tops[i] ?? 0, px, share };
+  });
+
+  const pace = (fr: typeof frames) =>
+    fr.map((f) => {
+      const speed = clamp(f.px / f.share, cfg.minSpeed, cfg.maxSpeed);
+      return { start: f.start, px: f.px, sec: f.px / speed, speed };
+    });
+  const sum = (s: Seg[]) => s.reduce((a, x) => a + x.sec, 0);
+
+  let segs = pace(frames);
+  const total = sum(segs);
+  if (total > cfg.band[1] || total < cfg.band[0]) {
+    const k = cfg.targetTotal / total;
+    segs = pace(
+      frames.map((f) => ({ ...f, share: clamp(f.share * k, cfg.minShare, cfg.maxShare) }))
+    );
+  }
+
+  return { segs, totalSec: sum(segs) };
+}
+
+function segAt(segs: Seg[], y: number) {
+  for (let i = segs.length - 1; i >= 0; i--) if (y >= segs[i].start - 2) return segs[i];
+  return segs[0];
+}
 
 const SCROLL_KEYS = new Set([
   "ArrowDown",
@@ -38,51 +135,70 @@ export default function AutoPlay() {
     setPhase(p);
   }, []);
 
+  const segs = useRef<Seg[]>([]);
   const raf = useRef(0);
   const last = useRef(0);
   const carry = useRef(0);
   const ring = useRef<SVGCircleElement>(null);
-  const btn = useRef<HTMLButtonElement>(null);
+  const [estMin, setEstMin] = useState(0);
 
-  const maxY = () =>
-    Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+  const maxY = () => Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
 
   const drawProgress = useCallback(() => {
     const c = ring.current;
     if (!c) return;
     const len = c.r.baseVal.value * 2 * Math.PI;
     const max = maxY();
-    const p = max > 0 ? Math.min(1, Math.max(0, window.scrollY / max)) : 0;
+    const p = max > 0 ? clamp(window.scrollY / max, 0, 1) : 0;
     c.style.strokeDasharray = `${len}`;
     c.style.strokeDashoffset = `${len * (1 - p)}`;
   }, []);
 
-  // --- the slow walk -------------------------------------------------------
+  const measure = useCallback(() => {
+    const { segs: s, totalSec } = buildSegments();
+    segs.current = s;
+    setEstMin(Math.max(1, Math.round(totalSec / 60)));
+    return s;
+  }, []);
+
+  /** Estimate the run-time quietly, after the intro has settled. */
+  useEffect(() => {
+    const t = window.setTimeout(measure, 1200);
+    return () => window.clearTimeout(t);
+  }, [measure]);
+
+  // --- the walk ------------------------------------------------------------
   useEffect(() => {
     if (phase !== "playing") {
       cancelAnimationFrame(raf.current);
       return;
     }
+    const list = measure();
+    let speed = segAt(list, window.scrollY)?.speed ?? 60;
     last.current = performance.now();
     carry.current = 0;
 
     const step = (t: number) => {
       if (phaseRef.current !== "playing") return;
       const max = maxY();
-      const speed = speedFor(max);
+      const y = window.scrollY;
+      if (y >= max - 1) {
+        setBoth("done");
+        drawProgress();
+        return;
+      }
+
       const dt = Math.min(0.06, (t - last.current) / 1000);
       last.current = t;
+
+      // ease towards this section's pace instead of jumping at boundaries
+      const target = segAt(list, y)?.speed ?? speed;
+      speed += (target - speed) * Math.min(1, dt * 2.5);
 
       carry.current += speed * dt;
       const whole = Math.floor(carry.current);
       if (whole > 0) {
         carry.current -= whole;
-        const y = window.scrollY;
-        if (y >= max - 1) {
-          setBoth("done");
-          drawProgress();
-          return;
-        }
         window.scrollBy(0, Math.min(whole, max - y));
         drawProgress();
       }
@@ -91,7 +207,22 @@ export default function AutoPlay() {
 
     raf.current = requestAnimationFrame(step);
     return () => cancelAnimationFrame(raf.current);
-  }, [phase, drawProgress, setBoth]);
+  }, [phase, measure, drawProgress, setBoth]);
+
+  // --- re-measure if the layout changes mid-walk ---------------------------
+  useEffect(() => {
+    if (phase !== "playing") return;
+    let queued = 0;
+    const onResize = () => {
+      window.clearTimeout(queued);
+      queued = window.setTimeout(measure, 400);
+    };
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.clearTimeout(queued);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [phase, measure]);
 
   // --- progress ring tracking (also for normal manual scrolling) -----------
   useEffect(() => {
@@ -167,11 +298,11 @@ export default function AutoPlay() {
   };
 
   const playing = phase === "playing";
+  const est = estMin ? ` · ~${estMin} min` : "";
 
   return (
     <div data-autoplay className="autoplay-in fixed bottom-6 right-5 z-[98] md:bottom-8 md:right-8">
       <button
-        ref={btn}
         type="button"
         onClick={toggle}
         aria-pressed={playing}
@@ -180,14 +311,10 @@ export default function AutoPlay() {
             ? "Pause the slow auto-scroll"
             : phase === "done"
               ? "Replay the site from the top"
-              : "Play: slowly scroll through the whole site"
+              : `Play: slowly scroll through the whole site${est}`
         }
         title={
-          playing
-            ? "Pause"
-            : phase === "done"
-              ? "Replay from the top"
-              : "Auto-scroll slowly"
+          playing ? "Pause" : phase === "done" ? "Replay from the top" : `Auto-scroll slowly${est}`
         }
         className="group relative grid h-11 w-11 place-items-center rounded-full border border-paper/20 bg-ink/45 text-paper/75 backdrop-blur-[2px] transition-[color,border-color,transform] duration-300 hover:border-amber hover:text-amber focus-visible:border-amber focus-visible:text-amber active:scale-95 md:h-12 md:w-12"
       >
