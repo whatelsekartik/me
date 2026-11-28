@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { ScrollTrigger } from "./lib/gsap";
 import Nav from "./components/Nav";
 import PencilTrail from "./components/PencilTrail";
+import AutoPlay from "./components/AutoPlay";
 import Hero from "./scenes/Hero";
 import About from "./scenes/About";
 import FiveWords from "./scenes/FiveWords";
@@ -60,6 +61,7 @@ export default function App() {
       </main>
       <Nav />
       <PencilTrail />
+      <AutoPlay />
       <div className="vignette" aria-hidden="true" />
       <div className="grain" aria-hidden="true" />
     </>

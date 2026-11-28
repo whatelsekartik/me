@@ -271,6 +271,32 @@ body {
   border-radius: 2px;
 }
 
+/* ---------- auto-scroll (play) control ---------- */
+.autoplay-in {
+  bottom: max(1.5rem, env(safe-area-inset-bottom));
+  animation: autoplay-in 1.4s cubic-bezier(0.16, 1, 0.3, 1) 1.8s both;
+}
+@media (min-width: 768px) {
+  .autoplay-in {
+    bottom: 2rem;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .autoplay-in {
+    animation-delay: 0s;
+  }
+}
+@keyframes autoplay-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 /* ---------- reduced motion: everything stacks, nothing pins ---------- */
 .rm .pin-wrap {
   height: auto !important;
