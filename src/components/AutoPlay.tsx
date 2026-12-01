@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 /**
- * Minimal play button: walks the whole page from top to bottom.
+ * Auto-scroll controls: walk the whole page from top to bottom at an adjustable rate.
  *
  * Pacing is computed section by section, because the chapters are not equal:
  * some are 700vh of pinned, scrubbed animation (Five words, Something I'm
@@ -14,7 +14,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
  *   share = max(anim, read), clamped
  *
  * The shares are then normalised to a target run-time, and velocity inside a
- * chapter is px ÷ share, eased at boundaries so it never jumps.
+ * chapter is px ÷ share, eased at boundaries so it never jumps. A playback
+ * multiplier makes the whole walk faster without changing relative pacing.
  *
  * - rAF + window.scrollBy keeps ScrollTrigger pins/scrubs in sync
  * - any wheel / touch / key / link press hands control back
@@ -35,9 +36,14 @@ const cfg = {
   /** Per-chapter share bounds (seconds). */
   minShare: 9,
   maxShare: 75,
-  /** Velocity bounds (px per second) so nothing freezes or blurs. */
+  /** Base velocity bounds (px per second) before the playback multiplier. */
   minSpeed: 32,
   maxSpeed: 165,
+  /** Default and adjustable range for the playback-speed control. */
+  playbackRate: 1.75,
+  minPlaybackRate: 0.5,
+  maxPlaybackRate: 3,
+  playbackStep: 0.25,
   /** The opening and closing frames deserve room to breathe. */
   edgeBias: 1.25,
 };
@@ -140,6 +146,9 @@ export default function AutoPlay() {
   const last = useRef(0);
   const carry = useRef(0);
   const ring = useRef<SVGCircleElement>(null);
+  const [playbackRate, setPlaybackRate] = useState(cfg.playbackRate);
+  const playbackRateRef = useRef(cfg.playbackRate);
+  const baseTotalSec = useRef(0);
   const [estMin, setEstMin] = useState(0);
 
   const maxY = () => Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
@@ -157,7 +166,8 @@ export default function AutoPlay() {
   const measure = useCallback(() => {
     const { segs: s, totalSec } = buildSegments();
     segs.current = s;
-    setEstMin(Math.max(1, Math.round(totalSec / 60)));
+    baseTotalSec.current = totalSec;
+    setEstMin(Math.max(1, Math.round(totalSec / playbackRateRef.current / 60)));
     return s;
   }, []);
 
@@ -195,7 +205,7 @@ export default function AutoPlay() {
       const target = segAt(list, y)?.speed ?? speed;
       speed += (target - speed) * Math.min(1, dt * 2.5);
 
-      carry.current += speed * dt;
+      carry.current += speed * playbackRateRef.current * dt;
       const whole = Math.floor(carry.current);
       if (whole > 0) {
         carry.current -= whole;
@@ -259,9 +269,17 @@ export default function AutoPlay() {
       const t = e.target as HTMLElement | null;
       return !!(t?.closest && t.closest("[data-autoplay]"));
     };
+    const fromSpeedControl = (e: Event) => {
+      const t = e.target as HTMLElement | null;
+      return !!(t?.closest && t.closest("#autoplay-speed"));
+    };
 
-    const onWheel = () => stop();
-    const onTouch = () => stop();
+    const onWheel = (e: WheelEvent) => {
+      if (!fromSpeedControl(e)) stop();
+    };
+    const onTouch = (e: TouchEvent) => {
+      if (!fromSpeedControl(e)) stop();
+    };
     const onKey = (e: KeyboardEvent) => {
       if (!SCROLL_KEYS.has(e.key)) return;
       if (fromOurUi(e)) return;
@@ -301,20 +319,59 @@ export default function AutoPlay() {
   const est = estMin ? ` · ~${estMin} min` : "";
 
   return (
-    <div data-autoplay className="autoplay-in fixed bottom-6 right-5 z-[98] md:bottom-8 md:right-8">
+    <div data-autoplay className="autoplay-in fixed bottom-6 right-5 z-[98] flex items-center gap-2.5 md:bottom-8 md:right-8">
+      <label
+        htmlFor="autoplay-speed"
+        className="flex w-36 flex-col gap-1 rounded-2xl border border-paper/15 bg-ink/80 px-3 py-2 shadow-lg backdrop-blur-md sm:w-40"
+      >
+        <span className="flex items-center justify-between font-mono text-[0.55rem] uppercase tracking-[0.16em] text-paper/55">
+          <span>Speed</span>
+          <output htmlFor="autoplay-speed" className="text-[0.65rem] tracking-normal text-amber">
+            {playbackRate}×
+          </output>
+        </span>
+        <input
+          id="autoplay-speed"
+          type="range"
+          min={cfg.minPlaybackRate}
+          max={cfg.maxPlaybackRate}
+          step={cfg.playbackStep}
+          value={playbackRate}
+          onChange={(event) => {
+            const next = Number(event.currentTarget.value);
+            playbackRateRef.current = next;
+            setPlaybackRate(next);
+            if (baseTotalSec.current > 0) {
+              setEstMin(Math.max(1, Math.round(baseTotalSec.current / next / 60)));
+            }
+          }}
+          aria-label="Auto-scroll speed"
+          aria-valuetext={`${playbackRate} times speed`}
+          className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-paper/20"
+          style={{ accentColor: "var(--color-amber)" }}
+        />
+        <span className="flex justify-between font-mono text-[0.5rem] leading-none tabular-nums text-paper/35" aria-hidden="true">
+          <span>{cfg.minPlaybackRate}×</span>
+          <span>{cfg.maxPlaybackRate}×</span>
+        </span>
+      </label>
       <button
         type="button"
         onClick={toggle}
         aria-pressed={playing}
         aria-label={
           playing
-            ? "Pause the slow auto-scroll"
+            ? "Pause the auto-scroll"
             : phase === "done"
               ? "Replay the site from the top"
-              : `Play: slowly scroll through the whole site${est}`
+              : `Play: auto-scroll through the whole site at ${playbackRate}× speed${est}`
         }
         title={
-          playing ? "Pause" : phase === "done" ? "Replay from the top" : `Auto-scroll slowly${est}`
+          playing
+            ? "Pause"
+            : phase === "done"
+              ? "Replay from the top"
+              : `Auto-scroll at ${playbackRate}× speed${est}`
         }
         className="group relative grid h-11 w-11 place-items-center rounded-full border border-paper/20 bg-ink/45 text-paper/75 backdrop-blur-[2px] transition-[color,border-color,transform] duration-300 hover:border-amber hover:text-amber focus-visible:border-amber focus-visible:text-amber active:scale-95 md:h-12 md:w-12"
       >
@@ -369,7 +426,7 @@ export default function AutoPlay() {
 
       <span className="sr-only" role="status" aria-live="polite">
         {playing
-          ? "Auto-scrolling. Press the button again, or scroll, to stop."
+          ? `Auto-scrolling at ${playbackRate}× speed. Press the button again, or scroll, to stop.`
           : phase === "done"
             ? "Reached the end of the page."
             : ""}
